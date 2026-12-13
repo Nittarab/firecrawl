@@ -186,6 +186,9 @@ jobs:
     name: "core-unit #2 [arm=${{ inputs.second_arm || 'treatment' }}]"
     runs-on: ubuntu-24.04
     needs: first
+    # Both arms of a pair must always execute: a failing arm (e.g. a test-parity
+    # failure under the treatment pool) must not skip the other arm's timing.
+    if: ${{ !cancelled() }}
     timeout-minutes: 90
     env:
       USE_GO_MARKDOWN_PARSER: 'true'
