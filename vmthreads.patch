@@ -1,0 +1,12 @@
+diff --git a/apps/api/vitest.core.config.ts b/apps/api/vitest.core.config.ts
+index 8c2be9f..48d45f1 100644
+--- a/apps/api/vitest.core.config.ts
++++ b/apps/api/vitest.core.config.ts
+@@ -27,6 +27,7 @@ export default mergeConfig(
+     test: {
+       exclude: outsideCoreSuite,
+       setupFiles: ["./vitest.core.setup.ts"],
++      pool: "vmThreads",
+     },
+   }),
+ );

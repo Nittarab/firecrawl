@@ -1,0 +1,193 @@
+name: bench-core-unit
+
+# Benchmark harness: reproduce the firecrawl "API Core Unit Tests" workflow
+# (apps/api `pnpm test:core`) on a standard GitHub-hosted runner, pairing the
+# default Vitest 4 pool (forks) against `pool: "vmThreads"` — exactly one
+# effective pool change, scoped to the core CI suite.
+#
+# This workflow is the ONLY workflow on this branch (an orphan branch). It only
+# triggers on an exact push to this branch or on manual dispatch. It never runs
+# on main, never opens PRs, uses no secrets, no deployments, no self-hosted or
+# paid runners, and performs no external reporting or writes. Source is checked
+# out from the immutable public upstream SHA below; credentials are not
+# persisted.
+
+on:
+  workflow_dispatch:
+    inputs:
+      first_arm:
+        description: 'Arm that runs FIRST in this pair'
+        required: true
+        type: choice
+        default: baseline
+        options:
+          - baseline
+          - treatment
+      second_arm:
+        description: 'Arm that runs SECOND in this pair'
+        required: true
+        type: choice
+        default: treatment
+        options:
+          - baseline
+          - treatment
+  push:
+    branches:
+      - bench-firecrawl-vitest-core
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: firecrawl/firecrawl
+  UPSTREAM_SHA: 30db9e2b2fd558aac4788a866dd5cf02d53b181c
+  PNPM_VERSION: 11.4.0
+  NODE_VERSION: '22'
+  GO_VERSION: '1.26'
+
+jobs:
+  first:
+    name: "core-unit #1 [arm=${{ inputs.first_arm || 'baseline' }}]"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      USE_GO_MARKDOWN_PARSER: 'true'
+      BENCH_ARM: ${{ inputs.first_arm || 'baseline' }}
+    steps: &steps
+      - name: Runner + hardware check (standard hosted only)
+        run: |
+          set -euo pipefail
+          echo "OS=$RUNNER_OS ARCH=$RUNNER_ARCH ENV=$RUNNER_ENVIRONMENT NAME=$RUNNER_NAME"
+          echo "runner.context: os=${{ runner.os }} arch=${{ runner.arch }}"
+          if [ "$RUNNER_ENVIRONMENT" != "github-hosted" ]; then
+            echo "ERROR: not a GitHub-hosted runner (RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT)"; exit 1
+          fi
+          if [ "$RUNNER_OS" != "Linux" ] || [ "$RUNNER_ARCH" != "X64" ]; then
+            echo "ERROR: unexpected runner $RUNNER_OS/$RUNNER_ARCH"; exit 1
+          fi
+          echo "--- CPU ---"; nproc; lscpu | grep -E 'Model name|^CPU\(s\)|Core|Thread|Architecture' || true
+          echo "--- RAM ---"; free -h; grep MemTotal /proc/meminfo
+          echo "--- system ---"; uname -a; date -u '+%Y-%m-%dT%H:%M:%SZ'
+          echo "Runner check OK: standard GitHub-hosted ubuntu-24.04"
+
+      - name: Checkout upstream source (immutable SHA, no persisted credentials)
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --depth 1 origin "${UPSTREAM_SHA}"
+          git checkout --detach "${UPSTREAM_SHA}"
+          actual="$(git rev-parse HEAD)"
+          echo "checked out HEAD=$actual"
+          [ "$actual" = "${UPSTREAM_SHA}" ] || { echo "ERROR: SHA mismatch"; exit 1; }
+          git config --unset-all remote.origin.url.credentials 2>/dev/null || true
+
+      - name: Fetch benchmark harness files (from this branch commit)
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}"
+          for i in 1 2 3 4 5; do
+            if curl -fsSL "$base/measure.mjs" -o "$RUNNER_TEMP/measure.mjs" && \
+               curl -fsSL "$base/vmthreads.patch" -o "$RUNNER_TEMP/vmthreads.patch"; then
+              break
+            fi
+            echo "retry $i: harness files not yet available, waiting 5s..."
+            sleep 5
+          done
+          [ -s "$RUNNER_TEMP/measure.mjs" ] && [ -s "$RUNNER_TEMP/vmthreads.patch" ] || { echo "ERROR: failed to fetch harness files"; exit 1; }
+          echo "measure.mjs sha256: $(sha256sum "$RUNNER_TEMP/measure.mjs" | cut -d' ' -f1)"
+          echo "vmthreads.patch sha256: $(sha256sum "$RUNNER_TEMP/vmthreads.patch" | cut -d' ' -f1)"
+          echo "--- vmthreads.patch (reviewed) ---"; cat "$RUNNER_TEMP/vmthreads.patch"
+
+      - name: Setup pnpm ${{ env.PNPM_VERSION }}
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Record toolchain + worker-count baseline
+        run: |
+          set -euo pipefail
+          echo "node: $(node -v)"; echo "pnpm: $(pnpm -v)"; echo "go: $(go version)"
+          echo "rustc: $(rustc --version 2>/dev/null || echo 'not yet on PATH (toolchain pinned by rust-toolchain.toml)')"
+          node -e 'const os=require("os"); console.log(JSON.stringify({availableParallelism: os.availableParallelism(), cpus: os.cpus().length, totalmemMB: Math.round(os.totalmem()/1048576)}))'
+
+      - name: Install API dependencies
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build native lib (Rust)
+        working-directory: apps/api/native
+        run: ./node_modules/.bin/napi build --platform --release
+
+      - name: Build go-html-to-md (Go)
+        working-directory: apps/api/sharedLibs/go-html-to-md
+        run: go build -o libhtml-to-markdown.so -buildmode=c-shared html-to-markdown.go
+
+      - name: Typecheck API
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: pnpm exec tsc --noEmit
+
+      - name: Lint API
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: pnpm run lint
+
+      - name: Check reviewed vendors
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: pnpm run check-vendors
+
+      - name: Format check
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: pnpm run format:check
+
+      - name: Apply treatment patch (vmThreads) + show effective pool
+        run: |
+          set -euo pipefail
+          echo "BENCH_ARM=$BENCH_ARM"
+          if [ "$BENCH_ARM" = "treatment" ]; then
+            git apply "$RUNNER_TEMP/vmthreads.patch"
+            echo ">>> applied vmThreads pool patch"
+          else
+            echo ">>> baseline: no patch (Vitest 4 default pool: forks)"
+          fi
+          echo "--- git diff --stat ---"; git diff --stat
+          echo "--- effective core config test block ---"
+          grep -nE 'pool|exclude|setupFiles' apps/api/vitest.core.config.ts || true
+          echo "--- base config pool comment ---"
+          grep -nE 'pool|forks|isolate' apps/api/vitest.config.ts || true
+
+      - name: Run core unit tests (measured)
+        working-directory: apps/api
+        env:
+          npm_config_ignore_scripts: 'true'
+        run: node "$RUNNER_TEMP/measure.mjs" -- pnpm test:core --reporter=default --reporter=github-actions
+
+  second:
+    name: "core-unit #2 [arm=${{ inputs.second_arm || 'treatment' }}]"
+    runs-on: ubuntu-24.04
+    needs: first
+    timeout-minutes: 90
+    env:
+      USE_GO_MARKDOWN_PARSER: 'true'
+      BENCH_ARM: ${{ inputs.second_arm || 'treatment' }}
+    steps: *steps
